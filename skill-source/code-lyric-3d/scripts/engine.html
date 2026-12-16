@@ -1,0 +1,1262 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Code-Lyric 3D Engine</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #020308;
+    font-family: 'JetBrains Mono', 'Noto Sans Thai', 'Noto Sans CJK JP', 'Noto Sans CJK KR', 'Noto Sans CJK SC', 'Waree', 'Loma', 'DejaVu Sans Mono', monospace;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: geometricPrecision;
+  }
+
+  #viewport {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #020308;
+  }
+
+  #bg-canvas, #fx-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+  #bg-canvas { z-index: 1; }
+  #fx-canvas { z-index: 5; }
+
+  #stage {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    perspective: 950px;
+    perspective-origin: 50% 50%;
+    overflow: hidden;
+  }
+
+  #camera-rig {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 1200px;
+    transform-style: preserve-3d;
+    transform-origin: 0 0;
+    will-change: transform;
+  }
+
+  #code-plane {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: var(--line-gap, 28px);
+    padding: 40px 60px;
+    transform-style: preserve-3d;
+  }
+
+  .code-line-wrap {
+    position: relative;
+    white-space: pre;
+    font-size: var(--font-size, 62px);
+    font-weight: 800;
+    line-height: 1.32;
+    letter-spacing: -0.015em;
+    transform-origin: left center;
+    will-change: filter, opacity, transform;
+  }
+
+  .code-line-main {
+    position: relative;
+    display: inline-block;
+  }
+
+  /* Crisp floor reflection for Spark preset */
+  .code-line-reflect {
+    display: none;
+    position: absolute;
+    left: 0;
+    top: 96%;
+    transform: scaleY(-0.88) skewX(6deg);
+    transform-origin: 0 50%;
+    pointer-events: none;
+    opacity: 0.68;
+    filter: blur(1.0px);
+    -webkit-mask-image: linear-gradient(to top, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.38) 52%, rgba(0,0,0,0) 92%);
+    mask-image: linear-gradient(to top, rgba(0,0,0,0.92) 0%, rgba(0,0,0,0.38) 52%, rgba(0,0,0,0) 92%);
+  }
+
+  body.preset-spark .code-line-wrap.is-active .code-line-reflect,
+  body.preset-sakura .code-line-wrap.is-active .code-line-reflect,
+  body.preset-arctic .code-line-wrap.is-active .code-line-reflect {
+    display: inline-block;
+  }
+
+  .tok {
+    display: inline;
+  }
+
+  /* Cursor beam */
+  .cursor-beam {
+    display: inline-block;
+    width: var(--cursor-w, 6px);
+    height: 1.08em;
+    vertical-align: -0.16em;
+    margin-left: 3px;
+    border-radius: 3px;
+    background: var(--cursor-color, #ffffff);
+    box-shadow:
+      0 0 8px var(--cursor-color, #ffffff),
+      0 0 22px var(--cursor-glow, #38bdf8),
+      0 0 48px var(--cursor-glow, #38bdf8);
+  }
+
+  /* Subtle vignette & optical post-layer */
+  #vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    pointer-events: none;
+  }
+
+  #title-badge {
+    position: absolute;
+    top: 8.5%;
+    left: 7%;
+    right: 7%;
+    z-index: 7;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    opacity: 0;
+    pointer-events: none;
+  }
+  #title-badge .dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    margin-right: 10px;
+  }
+  #title-badge .left {
+    display: flex;
+    align-items: center;
+    color: rgba(255,255,255,0.68);
+  }
+  #title-badge .right {
+    color: rgba(255,255,255,0.42);
+    font-size: 18px;
+  }
+</style>
+</head>
+<body>
+<div id="viewport">
+  <canvas id="bg-canvas"></canvas>
+  <div id="stage">
+    <div id="camera-rig">
+      <div id="code-plane"></div>
+    </div>
+  </div>
+  <canvas id="fx-canvas"></canvas>
+  <div id="vignette"></div>
+  <div id="title-badge">
+    <div class="left"><span class="dot"></span><span id="title-text"></span></div>
+    <div class="right" id="subtitle-text"></div>
+  </div>
+</div>
+
+<script>
+(() => {
+  // Deterministic PRNG (Mulberry32)
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Grapheme segmenter so Thai vowels/tone marks never split off base consonants
+  const segmenter = typeof Intl !== 'undefined' && Intl.Segmenter
+    ? new Intl.Segmenter('th', { granularity: 'grapheme' })
+    : null;
+
+  function splitGraphemes(str) {
+    if (!str) return [];
+    if (segmenter) {
+      return Array.from(segmenter.segment(str), s => s.segment);
+    }
+    return Array.from(str);
+  }
+
+  // Visual Presets inspired by Code-Lyric Spark, Velvet, and Sunset
+  const PRESETS = {
+    spark: {
+      name: 'Code-Lyric Spark',
+      bgColor: '#020308',
+      perspective: 860,
+      fontSize: { vertical: 64, horizontal: 72 },
+      lineGap: 36,
+      cursorColor: '#ffffff',
+      cursorGlow: '#4ade80',
+      cursorWidth: 7,
+      camera: {
+        rotX: 14,
+        rotY: -12,
+        rotZ: -2.2,
+        baseScale: 1.06,
+        kickZoom: 0.048,
+        kickShakeX: 11,
+        kickShakeY: 8,
+        kickRoll: 0.9,
+        followStrength: 0.16,
+        cranePullBack: false
+      },
+      dof: {
+        blurPerLine: 2.2,
+        opacityFalloff: 0.24,
+        minOpacity: 0.16
+      },
+      vignette: 'radial-gradient(ellipse at 50% 48%, rgba(0,0,0,0) 42%, rgba(0,0,0,0.82) 100%)',
+      colors: {
+        keyword:  { fill: '#c084fc', glow: 'rgba(192,132,252,0.85)' },
+        function: { fill: '#38bdf8', glow: 'rgba(56,189,248,0.85)' },
+        method:   { fill: '#60a5fa', glow: 'rgba(96,165,250,0.85)' },
+        string:   { fill: '#4ade80', glow: 'rgba(74,222,128,0.88)' },
+        thai:     { fill: '#facc15', glow: 'rgba(250,204,21,0.88)' },
+        jp:       { fill: '#fb7185', glow: 'rgba(251,113,133,0.88)' },
+        kr:       { fill: '#67e8f9', glow: 'rgba(103,232,249,0.88)' },
+        zh:       { fill: '#fb923c', glow: 'rgba(251,146,60,0.88)' },
+        number:   { fill: '#fb923c', glow: 'rgba(251,146,60,0.88)' },
+        operator: { fill: '#f472b6', glow: 'rgba(244,114,182,0.85)' },
+        comment:  { fill: '#64748b', glow: 'rgba(100,116,139,0.45)' },
+        punct:    { fill: '#e2e8f0', glow: 'rgba(226,232,240,0.65)' },
+        ident:    { fill: '#f8fafc', glow: 'rgba(248,250,252,0.75)' }
+      },
+      glowLayers: (c) => `0 0 8px ${c.glow}, 0 0 22px ${c.glow}, 0 0 46px ${c.glow}`,
+      dotColor: '#4ade80'
+    },
+
+    velvet: {
+      name: 'Code-Lyric Velvet',
+      bgColor: '#05060f',
+      perspective: 980,
+      fontSize: { vertical: 56, horizontal: 66 },
+      lineGap: 32,
+      cursorColor: '#fff5f7',
+      cursorGlow: '#ff5e8a',
+      cursorWidth: 5,
+      camera: {
+        rotX: 9,
+        rotY: -14,
+        rotZ: -1.4,
+        baseScale: 1.02,
+        kickZoom: 0.018,
+        kickShakeX: 3.5,
+        kickShakeY: 2.5,
+        kickRoll: 0.25,
+        followStrength: 0.11,
+        cranePullBack: true,
+        craneDuration: 2.8,
+        craneEndScale: 0.62
+      },
+      dof: {
+        blurPerLine: 2.9,
+        opacityFalloff: 0.22,
+        minOpacity: 0.18
+      },
+      vignette: 'radial-gradient(ellipse at 50% 45%, rgba(8,10,24,0.02) 38%, rgba(3,4,12,0.86) 100%)',
+      // 3 luxury signature colors: Velvet Rose (#ff5e8a), Rain-Ice (#7dd3fc), Warm Champagne (#fde68a)
+      colors: {
+        keyword:  { fill: '#ff5e8a', glow: 'rgba(255,94,138,0.78)' },
+        function: { fill: '#7dd3fc', glow: 'rgba(125,211,252,0.76)' },
+        method:   { fill: '#93c5fd', glow: 'rgba(147,197,253,0.72)' },
+        string:   { fill: '#fde68a', glow: 'rgba(253,230,138,0.82)' },
+        thai:     { fill: '#fda4af', glow: 'rgba(253,164,175,0.82)' },
+        jp:       { fill: '#fde68a', glow: 'rgba(253,230,138,0.82)' },
+        kr:       { fill: '#bae6fd', glow: 'rgba(186,230,253,0.82)' },
+        zh:       { fill: '#fed7aa', glow: 'rgba(254,215,170,0.82)' },
+        number:   { fill: '#fde68a', glow: 'rgba(253,230,138,0.78)' },
+        operator: { fill: '#ff5e8a', glow: 'rgba(255,94,138,0.75)' },
+        comment:  { fill: '#64748b', glow: 'rgba(125,211,252,0.30)' },
+        punct:    { fill: '#bae6fd', glow: 'rgba(125,211,252,0.55)' },
+        ident:    { fill: '#f1f5f9', glow: 'rgba(226,232,240,0.62)' }
+      },
+      glowLayers: (c) => `0 0 6px ${c.glow}, 0 0 18px ${c.glow}, 0 0 38px ${c.glow}`,
+      dotColor: '#ff5e8a'
+    },
+
+    sunset: {
+      name: 'Code-Lyric Sunset',
+      bgColor: '#07050a',
+      perspective: 760,
+      fontSize: { vertical: 66, horizontal: 78 },
+      lineGap: 34,
+      cursorColor: '#fff7ed',
+      cursorGlow: '#fb923c',
+      cursorWidth: 7,
+      camera: {
+        rotX: 13,
+        rotY: 16,
+        rotZ: -2.8,
+        baseScale: 1.18,
+        kickZoom: 0.032,
+        kickShakeX: 6.5,
+        kickShakeY: 4.5,
+        kickRoll: 0.45,
+        followStrength: 0.14,
+        cranePullBack: true,
+        craneDuration: 2.2,
+        craneEndScale: 0.78
+      },
+      dof: {
+        blurPerLine: 4.4, // Heavy Macro shallow DoF!
+        opacityFalloff: 0.25,
+        minOpacity: 0.14
+      },
+      vignette: 'radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 32%, rgba(8,3,6,0.88) 100%)',
+      // Sunset Amber × Deep Teal × Crimson Rose
+      colors: {
+        keyword:  { fill: '#f43f5e', glow: 'rgba(244,63,94,0.84)' },
+        function: { fill: '#2dd4bf', glow: 'rgba(45,212,191,0.82)' },
+        method:   { fill: '#14b8a6', glow: 'rgba(20,184,166,0.80)' },
+        string:   { fill: '#fb923c', glow: 'rgba(251,146,60,0.88)' },
+        thai:     { fill: '#fbbf24', glow: 'rgba(251,191,36,0.88)' },
+        jp:       { fill: '#fff1e6', glow: 'rgba(251,146,60,0.90)' },
+        kr:       { fill: '#5eead4', glow: 'rgba(94,234,212,0.88)' },
+        zh:       { fill: '#fda4af', glow: 'rgba(253,164,175,0.88)' },
+        number:   { fill: '#f97316', glow: 'rgba(249,115,22,0.86)' },
+        operator: { fill: '#fb7185', glow: 'rgba(251,113,133,0.82)' },
+        comment:  { fill: '#5eead4', glow: 'rgba(45,212,191,0.35)' },
+        punct:    { fill: '#fed7aa', glow: 'rgba(251,146,60,0.68)' },
+        ident:    { fill: '#fff7ed', glow: 'rgba(255,237,213,0.82)' }
+      },
+      glowLayers: (c) => `0 0 8px ${c.glow}, 0 0 24px ${c.glow}, 0 0 54px ${c.glow}`,
+      dotColor: '#fb923c'
+    },
+
+    sakura: {
+      name: 'Code-Lyric Sakura',
+      bgColor: '#020206',
+      perspective: 840,
+      fontSize: { vertical: 64, horizontal: 74 },
+      lineGap: 36,
+      cursorColor: '#fffbeb',
+      cursorGlow: '#fbbf24',
+      cursorWidth: 7,
+      camera: {
+        rotX: 12,
+        rotY: -13,
+        rotZ: -2.0,
+        baseScale: 1.08,
+        kickZoom: 0.032,
+        kickShakeX: 6.0,
+        kickShakeY: 4.0,
+        kickRoll: 0.4,
+        followStrength: 0.14,
+        cranePullBack: true,
+        craneDuration: 2.4,
+        craneEndScale: 0.72
+      },
+      dof: {
+        blurPerLine: 2.6,
+        opacityFalloff: 0.24,
+        minOpacity: 0.16
+      },
+      vignette: 'radial-gradient(ellipse at 50% 48%, rgba(0,0,0,0) 40%, rgba(2,2,6,0.86) 100%)',
+      // Tri-Color OLED: Sakura Rose (#f472b6) × Champagne Gold (#fbbf24) × Mint Cyan (#5eead4)
+      colors: {
+        keyword:  { fill: '#f472b6', glow: 'rgba(244,114,182,0.88)' },
+        function: { fill: '#5eead4', glow: 'rgba(94,234,212,0.86)' },
+        method:   { fill: '#2dd4bf', glow: 'rgba(45,212,191,0.82)' },
+        string:   { fill: '#5eead4', glow: 'rgba(94,234,212,0.88)' },
+        thai:     { fill: '#fbbf24', glow: 'rgba(251,191,36,0.92)' },
+        jp:       { fill: '#fbbf24', glow: 'rgba(251,191,36,0.92)' },
+        kr:       { fill: '#f9a8d4', glow: 'rgba(249,168,212,0.88)' },
+        zh:       { fill: '#fde68a', glow: 'rgba(253,230,138,0.88)' },
+        number:   { fill: '#fbbf24', glow: 'rgba(251,191,36,0.88)' },
+        operator: { fill: '#f472b6', glow: 'rgba(244,114,182,0.85)' },
+        comment:  { fill: '#94a3b8', glow: 'rgba(148,163,184,0.40)' },
+        punct:    { fill: '#f8fafc', glow: 'rgba(248,250,252,0.70)' },
+        ident:    { fill: '#ffffff', glow: 'rgba(255,255,255,0.82)' }
+      },
+      glowLayers: (c) => `0 0 8px ${c.glow}, 0 0 22px ${c.glow}, 0 0 48px ${c.glow}`,
+      dotColor: '#f472b6'
+    },
+
+    arctic: {
+      name: 'Code-Lyric Arctic',
+      bgColor: '#020309',
+      perspective: 840,
+      fontSize: { vertical: 64, horizontal: 74 },
+      lineGap: 36,
+      cursorColor: '#f0f9ff',
+      cursorGlow: '#38bdf8',
+      cursorWidth: 7,
+      camera: {
+        rotX: 12,
+        rotY: 13,
+        rotZ: 1.8,
+        baseScale: 1.08,
+        kickZoom: 0.030,
+        kickShakeX: 5.5,
+        kickShakeY: 3.5,
+        kickRoll: 0.35,
+        followStrength: 0.14,
+        cranePullBack: true,
+        craneDuration: 2.4,
+        craneEndScale: 0.72
+      },
+      dof: {
+        blurPerLine: 2.8,
+        opacityFalloff: 0.24,
+        minOpacity: 0.16
+      },
+      vignette: 'radial-gradient(ellipse at 50% 48%, rgba(0,0,0,0) 40%, rgba(2,3,9,0.88) 100%)',
+      // Tri-Color OLED: Ice Blue (#7dd3fc) × Soft Gold (#fde047) × Electric Lavender (#c084fc)
+      colors: {
+        keyword:  { fill: '#c084fc', glow: 'rgba(192,132,252,0.88)' },
+        function: { fill: '#7dd3fc', glow: 'rgba(125,211,252,0.88)' },
+        method:   { fill: '#38bdf8', glow: 'rgba(56,189,248,0.85)' },
+        string:   { fill: '#a5b4fc', glow: 'rgba(165,180,252,0.90)' },
+        thai:     { fill: '#7dd3fc', glow: 'rgba(125,211,252,0.90)' },
+        jp:       { fill: '#c4b5fd', glow: 'rgba(196,181,253,0.90)' },
+        kr:       { fill: '#7dd3fc', glow: 'rgba(125,211,252,0.90)' },
+        zh:       { fill: '#fde047', glow: 'rgba(253,224,71,0.88)' },
+        number:   { fill: '#fde047', glow: 'rgba(253,224,71,0.88)' },
+        operator: { fill: '#38bdf8', glow: 'rgba(56,189,248,0.85)' },
+        comment:  { fill: '#64748b', glow: 'rgba(100,116,139,0.40)' },
+        punct:    { fill: '#fde047', glow: 'rgba(253,224,71,0.78)' },
+        ident:    { fill: '#f0f9ff', glow: 'rgba(240,249,255,0.80)' }
+      },
+      glowLayers: (c) => `0 0 8px ${c.glow}, 0 0 22px ${c.glow}, 0 0 48px ${c.glow}`,
+      dotColor: '#7dd3fc'
+    }
+  };
+
+  const KEYWORDS = new Set([
+    // TypeScript / JavaScript
+    'async', 'await', 'function', 'const', 'let', 'var', 'return', 'if', 'else',
+    'while', 'for', 'of', 'in', 'try', 'catch', 'finally', 'throw', 'new', 'class',
+    'import', 'from', 'export', 'default', 'true', 'false', 'null', 'undefined',
+    'yield', 'break', 'continue', 'switch', 'case', 'this', 'interface', 'type',
+    // Python
+    'def', 'lambda', 'elif', 'pass', 'with', 'as', 'None', 'True', 'False', 'self',
+    'raise', 'assert', 'not', 'and', 'or', 'is',
+    // Rust
+    'fn', 'mut', 'pub', 'match', 'impl', 'struct', 'enum', 'trait', 'Some', 'Ok',
+    'Err', 'loop', 'move', 'use', 'mod', 'where',
+    // Go
+    'func', 'go', 'chan', 'defer', 'package', 'range', 'select', 'make', 'nil', 'map',
+    // C++
+    'void', 'int', 'auto', 'std', 'cout', 'endl', 'nullptr', 'namespace', 'using',
+    'template', 'typename', 'virtual', 'override', 'include'
+  ]);
+
+  // Smart polyglot tokenizer supporting 5 coding languages (TS/JS, Python, Rust, Go, C++)
+  // and 5 spoken scripts (Thai, English, Japanese, Korean, Chinese)
+  function tokenizeLine(text) {
+    const tokens = [];
+    const hasKana = /[\u3040-\u30FF]/.test(text);
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+      // C++ preprocessor #include / #define vs Python comment #
+      if (text[i] === '#' && /^#(include|define|pragma)\b/.test(text.slice(i))) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z]/.test(text[j])) j++;
+        tokens.push({ type: 'keyword', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Comment // or #
+      if ((text[i] === '/' && text[i+1] === '/') || text[i] === '#') {
+        tokens.push({ type: 'comment', text: text.slice(i) });
+        break;
+      }
+      // String literals "..." or '...' or `...`
+      if (text[i] === '"' || text[i] === "'" || text[i] === '`') {
+        const q = text[i];
+        let j = i + 1;
+        while (j < n && text[j] !== q) {
+          if (text[j] === '\\') j++;
+          j++;
+        }
+        if (j < n) j++;
+        tokens.push({ type: 'string', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Whitespace
+      if (/\s/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /\s/.test(text[j])) j++;
+        tokens.push({ type: 'ident', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Numbers
+      if (/[0-9]/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /[0-9._]/.test(text[j])) j++;
+        tokens.push({ type: 'number', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Thai characters block
+      if (/[\u0E00-\u0E7F]/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /[\u0E00-\u0E7F]/.test(text[j])) j++;
+        tokens.push({ type: 'thai', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Korean Hangul block
+      if (/[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(text[j])) j++;
+        tokens.push({ type: 'kr', text: text.slice(i, j) });
+        i = j;
+        continue;
+      }
+      // Japanese Kana (plus adjacent Kanji) vs Chinese Hanzi
+      if (/[\u3040-\u30FF\u4E00-\u9FFF]/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /[\u3040-\u30FF\u4E00-\u9FFF\u3000-\u303F]/.test(text[j])) j++;
+        const seg = text.slice(i, j);
+        const isJP = /[\u3040-\u30FF]/.test(seg) || hasKana;
+        tokens.push({ type: isJP ? 'jp' : 'zh', text: seg });
+        i = j;
+        continue;
+      }
+      // Identifiers / Keywords / Functions / Rust macros (println!)
+      if (/[A-Za-z_$]/.test(text[i])) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(text[j])) j++;
+        if (text[j] === '!' && text[j + 1] === '(') j++; // Rust macro
+        const word = text.slice(i, j);
+        const prev = tokens[tokens.length - 1];
+        const nextChar = text[j] || '';
+        let type = 'ident';
+        if (KEYWORDS.has(word)) type = 'keyword';
+        else if (word.endsWith('!')) type = 'function';
+        else if (prev && (prev.text === '.' || prev.text === '::')) type = nextChar === '(' ? 'function' : 'method';
+        else if (nextChar === '(') type = 'function';
+        tokens.push({ type, text: word });
+        i = j;
+        continue;
+      }
+      // Multi-char operators (TS/JS, Python, Rust, Go, C++)
+      const two = text.slice(i, i + 2);
+      if (['++', '--', '=>', '->', '<-', ':=', '::', '<<', '>>', '==', '!=', '<=', '>=', '&&', '||', '+=', '-='].includes(two)) {
+        tokens.push({ type: 'operator', text: two });
+        i += 2;
+        continue;
+      }
+      if ('+-*/=<>!?&|:%'.includes(text[i])) {
+        tokens.push({ type: 'operator', text: text[i] });
+        i++;
+        continue;
+      }
+      tokens.push({ type: 'punct', text: text[i] });
+      i++;
+    }
+    return tokens;
+  }
+
+  // Global Engine State
+  let config = null;
+  let preset = PRESETS.spark;
+  let linesData = []; // processed with grapheme schedule
+  let width = 1080;
+  let height = 1920;
+  let fps = 60;
+  let totalDuration = 10;
+
+  let bgCanvas, bgCtx, fxCanvas, fxCtx;
+  let stageEl, cameraRigEl, codePlaneEl, vignetteEl;
+  let lineEls = [];
+
+  // Particle & atmospheric pools
+  let rand = mulberry32(1337);
+  let bokehOrbs = [];
+  let rainDrops = [];
+  let dustMotes = [];
+  let sparks = [];
+  let lastTypedCounts = [];
+
+  // Smooth camera state
+  const cam = {
+    x: 0, y: 0,
+    kick: 0,
+    kickDirX: 0,
+    kickDirY: 0,
+    kickDirR: 0,
+    initialized: false
+  };
+
+  function initAtmosphere() {
+    rand = mulberry32(202604);
+    bokehOrbs = [];
+    rainDrops = [];
+    dustMotes = [];
+    sparks = [];
+
+    if (config.preset === 'velvet') {
+      // Rich f/1.4 city bokeh lights (Velvet Rose, Rain-Ice, Warm Champagne)
+      const palette = [
+        'rgba(255, 94, 138, 0.16)',
+        'rgba(125, 211, 252, 0.14)',
+        'rgba(253, 230, 138, 0.14)',
+        'rgba(167, 139, 250, 0.11)',
+        'rgba(255, 255, 255, 0.08)'
+      ];
+      for (let i = 0; i < 28; i++) {
+        bokehOrbs.push({
+          x: rand() * width,
+          y: rand() * height,
+          r: 45 + rand() * 160,
+          vx: (rand() - 0.5) * 14,
+          vy: (rand() - 0.5) * 9,
+          color: palette[Math.floor(rand() * palette.length)],
+          phase: rand() * Math.PI * 2,
+          speed: 0.4 + rand() * 0.9
+        });
+      }
+      // Rain droplets streaking down glass
+      for (let i = 0; i < 95; i++) {
+        rainDrops.push({
+          x: rand() * width,
+          y: rand() * height,
+          r: 1.5 + rand() * 4.2,
+          vy: 140 + rand() * 480,
+          vx: -18 - rand() * 22,
+          len: 18 + rand() * 75,
+          alpha: 0.08 + rand() * 0.26,
+          isBead: rand() > 0.68
+        });
+      }
+    } else if (config.preset === 'sunset') {
+      // Heavy Macro Bokeh in Sunset Amber, Deep Teal, Crimson
+      const palette = [
+        'rgba(251, 146, 60, 0.19)',
+        'rgba(20, 184, 166, 0.16)',
+        'rgba(225, 29, 72, 0.16)',
+        'rgba(251, 191, 36, 0.14)'
+      ];
+      for (let i = 0; i < 24; i++) {
+        bokehOrbs.push({
+          x: rand() * width,
+          y: rand() * height,
+          r: 60 + rand() * 190,
+          vx: (rand() - 0.5) * 18,
+          vy: -4 - rand() * 12,
+          color: palette[Math.floor(rand() * palette.length)],
+          phase: rand() * Math.PI * 2,
+          speed: 0.5 + rand() * 0.8
+        });
+      }
+      for (let i = 0; i < 55; i++) {
+        dustMotes.push({
+          x: rand() * width,
+          y: rand() * height,
+          r: 1.2 + rand() * 3.0,
+          vx: (rand() - 0.5) * 26,
+          vy: -12 - rand() * 28,
+          alpha: 0.15 + rand() * 0.45,
+          phase: rand() * Math.PI * 2
+        });
+      }
+    } else {
+      // Spark: pure obsidian black with faint floating ember dust
+      for (let i = 0; i < 42; i++) {
+        dustMotes.push({
+          x: rand() * width,
+          y: rand() * height,
+          r: 0.9 + rand() * 2.2,
+          vx: (rand() - 0.5) * 22,
+          vy: -16 - rand() * 30,
+          alpha: 0.10 + rand() * 0.35,
+          phase: rand() * Math.PI * 2
+        });
+      }
+    }
+  }
+
+  function spawnSparks(screenX, screenY, burstCount, accentHex) {
+    const sparkPalette = config.preset === 'spark'
+      ? ['#ffffff', '#fef08a', '#38bdf8', '#4ade80', '#fb923c', accentHex || '#c084fc']
+      : config.preset === 'sunset'
+        ? ['#fff7ed', '#fbbf24', '#fb923c', '#f43f5e', '#2dd4bf']
+        : ['#ffffff', '#fde68a', '#fda4af', '#7dd3fc'];
+
+    for (let i = 0; i < burstCount; i++) {
+      const angle = (rand() * Math.PI * 2);
+      const speed = 130 + rand() * 520;
+      sparks.push({
+        x: screenX + (rand() - 0.5) * 8,
+        y: screenY + (rand() - 0.5) * 22,
+        vx: Math.cos(angle) * speed + 60,
+        vy: Math.sin(angle) * speed - 140,
+        life: 1.0,
+        decay: 1.5 + rand() * 2.1,
+        size: 1.8 + rand() * 3.4,
+        color: sparkPalette[Math.floor(rand() * sparkPalette.length)],
+        prevX: screenX,
+        prevY: screenY
+      });
+    }
+  }
+
+  function buildLineSchedule(rawLines) {
+    return rawLines.map((line, idx) => {
+      const tokens = line.tokens || tokenizeLine(line.text || '');
+      // Flatten into graphemes with token styling
+      const graphemes = [];
+      for (const tok of tokens) {
+        const gs = splitGraphemes(tok.text);
+        for (const g of gs) {
+          graphemes.push({ ch: g, type: tok.type });
+        }
+      }
+      const start = Number(line.start || 0);
+      const end = Number(line.end || (start + Math.max(0.8, graphemes.length * 0.065)));
+      // Leave a brief hold at end of line so viewer reads it comfortably
+      const typeDuration = Math.max(0.18, (end - start) * (line.typeRatio || 0.86));
+      return {
+        idx,
+        text: line.text || '',
+        start,
+        end,
+        typeDuration,
+        emphasis: !!line.emphasis,
+        graphemes
+      };
+    });
+  }
+
+  function renderTokensHTML(graphemes, visibleCount, showCursor) {
+    let html = '';
+    let currentType = null;
+    let buf = '';
+
+    const flush = () => {
+      if (!buf) return;
+      const spec = preset.colors[currentType] || preset.colors.ident;
+      const shadow = preset.glowLayers(spec);
+      const escaped = buf
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      html += `<span class="tok" style="color:${spec.fill};text-shadow:${shadow};">${escaped}</span>`;
+      buf = '';
+    };
+
+    const count = Math.min(visibleCount, graphemes.length);
+    for (let i = 0; i < count; i++) {
+      const g = graphemes[i];
+      if (g.type !== currentType) {
+        flush();
+        currentType = g.type;
+      }
+      buf += g.ch;
+    }
+    flush();
+
+    if (showCursor) {
+      html += `<span class="cursor-beam"></span>`;
+    }
+    return html;
+  }
+
+  function drawBackground(t, dt) {
+    bgCtx.clearRect(0, 0, width, height);
+
+    if (config.preset === 'spark' || config.preset === 'sakura' || config.preset === 'arctic') {
+      bgCtx.fillStyle = preset.bgColor || '#020308';
+      bgCtx.fillRect(0, 0, width, height);
+      // Subtle OLED floor horizon sheen
+      const sheenColor = config.preset === 'sakura'
+        ? 'rgba(244, 114, 182, 0.08)'
+        : config.preset === 'arctic'
+          ? 'rgba(56, 189, 248, 0.09)'
+          : 'rgba(20, 42, 68, 0.14)';
+      const grad = bgCtx.createLinearGradient(0, height * 0.45, 0, height);
+      grad.addColorStop(0, 'rgba(0, 0, 0, 0.0)');
+      grad.addColorStop(0.55, sheenColor);
+      grad.addColorStop(1, 'rgba(2, 3, 8, 0.96)');
+      bgCtx.fillStyle = grad;
+      bgCtx.fillRect(0, height * 0.45, width, height * 0.55);
+    } else if (config.preset === 'velvet') {
+      // Deep midnight rainy window gradient
+      const bgGrad = bgCtx.createLinearGradient(0, 0, width * 0.3, height);
+      bgGrad.addColorStop(0, '#090716');
+      bgGrad.addColorStop(0.5, '#070b18');
+      bgGrad.addColorStop(1, '#04050c');
+      bgCtx.fillStyle = bgGrad;
+      bgCtx.fillRect(0, 0, width, height);
+
+      // Soft city bokeh orbs (f/1.4 optical disc with subtle bright rim)
+      bgCtx.save();
+      bgCtx.globalCompositeOperation = 'screen';
+      for (const orb of bokehOrbs) {
+        orb.x = (orb.x + orb.vx * dt + width + orb.r * 2) % (width + orb.r * 2) - orb.r;
+        orb.y = (orb.y + orb.vy * dt + height + orb.r * 2) % (height + orb.r * 2) - orb.r;
+        const pulse = 0.85 + 0.15 * Math.sin(t * orb.speed + orb.phase);
+        const r = orb.r * pulse;
+        const g = bgCtx.createRadialGradient(orb.x, orb.y, 0, orb.x, orb.y, r);
+        g.addColorStop(0, orb.color);
+        g.addColorStop(0.55, orb.color);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        bgCtx.fillStyle = g;
+        bgCtx.beginPath();
+        bgCtx.arc(orb.x, orb.y, r, 0, Math.PI * 2);
+        bgCtx.fill();
+      }
+      bgCtx.restore();
+
+      // Diagonal rainy window streaks
+      bgCtx.save();
+      for (const drop of rainDrops) {
+        drop.x += drop.vx * dt;
+        drop.y += drop.vy * dt;
+        if (drop.y > height + 90) {
+          drop.y = -90;
+          drop.x = rand() * (width + 120);
+        }
+        if (drop.isBead) {
+          // Glass bead with tiny highlight
+          bgCtx.fillStyle = `rgba(186, 230, 253, ${drop.alpha * 0.7})`;
+          bgCtx.beginPath();
+          bgCtx.ellipse(drop.x, drop.y, drop.r * 0.75, drop.r * 1.4, 0, 0, Math.PI * 2);
+          bgCtx.fill();
+        } else {
+          const rg = bgCtx.createLinearGradient(drop.x, drop.y - drop.len, drop.x, drop.y);
+          rg.addColorStop(0, 'rgba(125,211,252,0)');
+          rg.addColorStop(1, `rgba(186,230,253,${drop.alpha})`);
+          bgCtx.strokeStyle = rg;
+          bgCtx.lineWidth = drop.r * 0.48;
+          bgCtx.beginPath();
+          bgCtx.moveTo(drop.x - drop.vx * 0.06, drop.y - drop.len);
+          bgCtx.lineTo(drop.x, drop.y);
+          bgCtx.stroke();
+        }
+      }
+      bgCtx.restore();
+    } else if (config.preset === 'sunset') {
+      // Sunset × Teal-Crimson moody base
+      const bgGrad = bgCtx.createRadialGradient(width * 0.72, height * 0.38, 40, width * 0.5, height * 0.5, Math.max(width, height) * 0.85);
+      bgGrad.addColorStop(0, '#1e0e14');
+      bgGrad.addColorStop(0.45, '#0a1216');
+      bgGrad.addColorStop(1, '#040408');
+      bgCtx.fillStyle = bgGrad;
+      bgCtx.fillRect(0, 0, width, height);
+
+      bgCtx.save();
+      bgCtx.globalCompositeOperation = 'screen';
+      for (const orb of bokehOrbs) {
+        orb.x = (orb.x + orb.vx * dt + width + orb.r * 2) % (width + orb.r * 2) - orb.r;
+        orb.y = (orb.y + orb.vy * dt + height + orb.r * 2) % (height + orb.r * 2) - orb.r;
+        const pulse = 0.88 + 0.12 * Math.sin(t * orb.speed + orb.phase);
+        const r = orb.r * pulse;
+        const g = bgCtx.createRadialGradient(orb.x, orb.y, 0, orb.x, orb.y, r);
+        g.addColorStop(0, orb.color);
+        g.addColorStop(0.65, orb.color);
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        bgCtx.fillStyle = g;
+        bgCtx.beginPath();
+        bgCtx.arc(orb.x, orb.y, r, 0, Math.PI * 2);
+        bgCtx.fill();
+      }
+      bgCtx.restore();
+    }
+  }
+
+  function drawForegroundFX(t, dt, cursorPos) {
+    fxCtx.clearRect(0, 0, width, height);
+
+    // Floating dust/ember motes
+    if (dustMotes.length > 0) {
+      fxCtx.save();
+      fxCtx.globalCompositeOperation = 'screen';
+      for (const m of dustMotes) {
+        m.x = (m.x + m.vx * dt + width) % width;
+        m.y = (m.y + m.vy * dt + height) % height;
+        const tw = 0.5 + 0.5 * Math.sin(t * 2.5 + m.phase);
+        fxCtx.fillStyle = config.preset === 'sunset'
+          ? `rgba(253, 186, 116, ${m.alpha * tw})`
+          : `rgba(186, 230, 253, ${m.alpha * tw})`;
+        fxCtx.beginPath();
+        fxCtx.arc(m.x, m.y, m.r, 0, Math.PI * 2);
+        fxCtx.fill();
+      }
+      fxCtx.restore();
+    }
+
+    // Cursor optical lens flare / warm halo
+    if (cursorPos) {
+      fxCtx.save();
+      fxCtx.globalCompositeOperation = 'screen';
+      const flareR = config.preset === 'sunset' ? 175 : config.preset === 'spark' ? 145 : 115;
+      const fg = fxCtx.createRadialGradient(cursorPos.x, cursorPos.y, 2, cursorPos.x, cursorPos.y, flareR);
+      if (config.preset === 'sunset') {
+        fg.addColorStop(0, 'rgba(255, 240, 200, 0.55)');
+        fg.addColorStop(0.32, 'rgba(251, 146, 60, 0.28)');
+        fg.addColorStop(0.65, 'rgba(244, 63, 94, 0.10)');
+        fg.addColorStop(1, 'rgba(0,0,0,0)');
+      } else if (config.preset === 'spark') {
+        fg.addColorStop(0, 'rgba(255, 255, 255, 0.42)');
+        fg.addColorStop(0.30, 'rgba(74, 222, 128, 0.20)');
+        fg.addColorStop(0.65, 'rgba(56, 189, 248, 0.08)');
+        fg.addColorStop(1, 'rgba(0,0,0,0)');
+      } else {
+        fg.addColorStop(0, 'rgba(255, 245, 247, 0.32)');
+        fg.addColorStop(0.35, 'rgba(255, 94, 138, 0.16)');
+        fg.addColorStop(1, 'rgba(0,0,0,0)');
+      }
+      fxCtx.fillStyle = fg;
+      fxCtx.beginPath();
+      fxCtx.arc(cursorPos.x, cursorPos.y, flareR, 0, Math.PI * 2);
+      fxCtx.fill();
+
+      // Anamorphic horizontal streak for Sunset & Spark
+      if (config.preset === 'sunset' || config.preset === 'spark') {
+        const sw = config.preset === 'sunset' ? 320 : 220;
+        const sg = fxCtx.createLinearGradient(cursorPos.x - sw, cursorPos.y, cursorPos.x + sw, cursorPos.y);
+        sg.addColorStop(0, 'rgba(0,0,0,0)');
+        sg.addColorStop(0.5, config.preset === 'sunset' ? 'rgba(251,146,60,0.34)' : 'rgba(125,211,252,0.26)');
+        sg.addColorStop(1, 'rgba(0,0,0,0)');
+        fxCtx.fillStyle = sg;
+        fxCtx.fillRect(cursorPos.x - sw, cursorPos.y - 2.5, sw * 2, 5);
+      }
+      fxCtx.restore();
+    }
+
+    // Update & render Sparks with gravity trails!
+    if (sparks.length > 0) {
+      fxCtx.save();
+      fxCtx.globalCompositeOperation = 'screen';
+      fxCtx.lineCap = 'round';
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i];
+        s.prevX = s.x;
+        s.prevY = s.y;
+        s.vy += 980 * dt; // gravity
+        s.vx *= Math.pow(0.985, dt * 60);
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.life -= s.decay * dt;
+        if (s.life <= 0) {
+          sparks.splice(i, 1);
+          continue;
+        }
+        fxCtx.globalAlpha = Math.max(0, Math.min(1, s.life));
+        fxCtx.strokeStyle = s.color;
+        fxCtx.lineWidth = s.size * s.life;
+        fxCtx.beginPath();
+        fxCtx.moveTo(s.prevX, s.prevY);
+        fxCtx.lineTo(s.x, s.y);
+        fxCtx.stroke();
+
+        // Hot core dot
+        fxCtx.fillStyle = '#ffffff';
+        fxCtx.beginPath();
+        fxCtx.arc(s.x, s.y, s.size * 0.45 * s.life, 0, Math.PI * 2);
+        fxCtx.fill();
+      }
+      fxCtx.restore();
+    }
+  }
+
+  // Public API invoked by Playwright renderer
+  window.initCodeLyric = function(cfg) {
+    config = Object.assign({
+      preset: 'spark',
+      width: 1080,
+      height: 1920,
+      fps: 60,
+      title: '',
+      subtitle: '',
+      lines: []
+    }, cfg);
+
+    preset = PRESETS[config.preset] || PRESETS.spark;
+    width = config.width;
+    height = config.height;
+    fps = config.fps;
+
+    document.body.className = `preset-${config.preset}`;
+    document.body.style.background = preset.bgColor;
+    document.getElementById('viewport').style.background = preset.bgColor;
+
+    const isVertical = height >= width;
+    const baseFontSize = config.fontSize || (isVertical ? preset.fontSize.vertical : preset.fontSize.horizontal);
+    // Scale proportionally if rendering 720p vs 1080p
+    const resScale = isVertical ? (width / 1080) : (width / 1920);
+    document.documentElement.style.setProperty('--font-size', `${Math.round(baseFontSize * resScale)}px`);
+    document.documentElement.style.setProperty('--line-gap', `${Math.round(preset.lineGap * resScale)}px`);
+    document.documentElement.style.setProperty('--cursor-color', preset.cursorColor);
+    document.documentElement.style.setProperty('--cursor-glow', preset.cursorGlow);
+    document.documentElement.style.setProperty('--cursor-w', `${Math.max(3, Math.round(preset.cursorWidth * resScale))}px`);
+
+    bgCanvas = document.getElementById('bg-canvas');
+    fxCanvas = document.getElementById('fx-canvas');
+    bgCanvas.width = width;
+    bgCanvas.height = height;
+    fxCanvas.width = width;
+    fxCanvas.height = height;
+    bgCtx = bgCanvas.getContext('2d');
+    fxCtx = fxCanvas.getContext('2d');
+
+    stageEl = document.getElementById('stage');
+    stageEl.style.perspective = `${Math.round(preset.perspective * resScale)}px`;
+    cameraRigEl = document.getElementById('camera-rig');
+    codePlaneEl = document.getElementById('code-plane');
+    vignetteEl = document.getElementById('vignette');
+    vignetteEl.style.background = preset.vignette;
+
+    // Optional subtle header badge inside safe zone
+    const badge = document.getElementById('title-badge');
+    if (config.title) {
+      badge.style.opacity = '1';
+      badge.style.fontSize = `${Math.round(22 * resScale)}px`;
+      badge.querySelector('.dot').style.background = preset.dotColor;
+      badge.querySelector('.dot').style.boxShadow = `0 0 12px ${preset.dotColor}`;
+      document.getElementById('title-text').textContent = config.title;
+      document.getElementById('subtitle-text').textContent = config.subtitle || preset.name;
+    } else {
+      badge.style.opacity = '0';
+    }
+
+    linesData = buildLineSchedule(config.lines);
+    lastTypedCounts = new Array(linesData.length).fill(0);
+    totalDuration = config.duration || (linesData.length ? linesData[linesData.length - 1].end + 2.5 : 8);
+
+    // Build DOM elements for each line
+    codePlaneEl.innerHTML = '';
+    lineEls = linesData.map((line, i) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'code-line-wrap';
+      wrap.dataset.idx = i;
+
+      const main = document.createElement('div');
+      main.className = 'code-line-main';
+
+      const refl = document.createElement('div');
+      refl.className = 'code-line-reflect';
+
+      wrap.appendChild(main);
+      wrap.appendChild(refl);
+      codePlaneEl.appendChild(wrap);
+      return { wrap, main, refl };
+    });
+
+    cam.initialized = false;
+    cam.kick = 0;
+    initAtmosphere();
+
+    return {
+      totalDuration,
+      lineCount: linesData.length
+    };
+  };
+
+  window.renderFrame = function(frameIdx) {
+    const dt = 1 / fps;
+    const t = frameIdx * dt;
+    const isVertical = height >= width;
+    const resScale = isVertical ? (width / 1080) : (width / 1920);
+
+    // 1. Determine active line in a pre-pass so only ONE line has the live cursor & floor reflection
+    let activeIdx = 0;
+    for (let i = 0; i < linesData.length; i++) {
+      if (t >= linesData[i].start) activeIdx = i;
+    }
+
+    let typedDeltaThisFrame = 0;
+    let lastTypedAccent = null;
+
+    for (let i = 0; i < linesData.length; i++) {
+      const line = linesData[i];
+      let visible = 0;
+      if (t >= line.start) {
+        const progress = Math.min(1, (t - line.start) / line.typeDuration);
+        visible = Math.floor(progress * line.graphemes.length);
+        if (t >= line.start + line.typeDuration) visible = line.graphemes.length;
+      }
+
+      if (visible > lastTypedCounts[i]) {
+        typedDeltaThisFrame += (visible - lastTypedCounts[i]);
+        const g = line.graphemes[Math.min(visible - 1, line.graphemes.length - 1)];
+        if (g && preset.colors[g.type]) lastTypedAccent = preset.colors[g.type].fill;
+      }
+      lastTypedCounts[i] = visible;
+
+      const isActive = (i === activeIdx && t >= line.start);
+      const isRecent = (i === activeIdx - 1 && t >= line.start);
+      const showCursor = isActive && (Math.floor(t * 2.2) % 2 === 0 || visible < line.graphemes.length);
+
+      const html = renderTokensHTML(line.graphemes, visible, showCursor);
+      lineEls[i].main.innerHTML = html;
+      if (config.preset === 'spark' || config.preset === 'sakura' || config.preset === 'arctic') {
+        lineEls[i].refl.innerHTML = html;
+      }
+
+      lineEls[i].wrap.classList.toggle('is-active', isActive);
+      lineEls[i].wrap.classList.toggle('is-recent', isRecent);
+    }
+
+    // 2. Apply Depth of Field & opacity falloff relative to activeIdx
+    const craneCfg = preset.camera;
+    let craneProgress = 0;
+    if (craneCfg.cranePullBack && totalDuration > 4) {
+      const craneStart = totalDuration - (craneCfg.craneDuration || 2.5);
+      if (t > craneStart) {
+        const u = Math.max(0, Math.min(1, (t - craneStart) / (craneCfg.craneDuration || 2.5)));
+        // Smooth cubic ease-in-out
+        craneProgress = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+      }
+    }
+
+    for (let i = 0; i < linesData.length; i++) {
+      const dist = Math.abs(i - activeIdx);
+      // During crane pull-back, soften DoF so all lines come into clear view!
+      const blurPx = dist === 0 ? 0 : dist * preset.dof.blurPerLine * resScale * (1 - craneProgress * 0.72);
+      const baseOp = t < linesData[i].start ? 0 : Math.max(preset.dof.minOpacity, 1 - dist * preset.dof.opacityFalloff);
+      const op = t < linesData[i].start ? 0 : (baseOp + (0.92 - baseOp) * craneProgress);
+      const scaleLine = (i === activeIdx && linesData[i].emphasis) ? 1.06 : 1.0;
+
+      lineEls[i].wrap.style.opacity = op.toFixed(3);
+      lineEls[i].wrap.style.filter = blurPx > 0.15 ? `blur(${blurPx.toFixed(2)}px)` : 'none';
+      lineEls[i].wrap.style.transform = `scale(${scaleLine})`;
+    }
+
+    // 3. Camera target tracking active line & cursor position inside codePlane
+    const activeWrap = lineEls[activeIdx] ? lineEls[activeIdx].wrap : null;
+    const cursorEl = activeWrap ? activeWrap.querySelector('.cursor-beam') : null;
+
+    // Measure full code block center for balanced framing & Crane Pull-Back outro
+    let maxLineW = 360 * resScale;
+    let firstTop = lineEls.length ? lineEls[0].wrap.offsetTop : 40;
+    let lastBottom = lineEls.length
+      ? (lineEls[lineEls.length - 1].wrap.offsetTop + lineEls[lineEls.length - 1].wrap.offsetHeight)
+      : 200;
+    for (let i = 0; i < lineEls.length; i++) {
+      const mw = lineEls[i].main.offsetWidth;
+      if (mw > maxLineW) maxLineW = mw;
+    }
+    const blockCenterX = (lineEls.length ? lineEls[0].wrap.offsetLeft : 60) + maxLineW * 0.5;
+    const blockCenterY = (firstTop + lastBottom) * 0.5;
+
+    let cursorLocalX = activeWrap ? activeWrap.offsetLeft + 140 * resScale : 140;
+    let targetY = activeWrap ? (activeWrap.offsetTop + activeWrap.offsetHeight * 0.5) : 120;
+    if (cursorEl && activeWrap) {
+      cursorLocalX = activeWrap.offsetLeft + cursorEl.offsetLeft;
+    }
+    // Keep typing centered nicely: bias slightly toward line body so start of line isn't pushed right
+    const minFocusX = (activeWrap ? activeWrap.offsetLeft : 60) + Math.min(maxLineW * 0.42, width * 0.28);
+    let targetX = Math.max(minFocusX, cursorLocalX - width * 0.08);
+
+    // During Crane Pull-Back outro, glide smoothly to dead-center of the whole code poem!
+    if (craneProgress > 0) {
+      targetX = targetX + (blockCenterX - targetX) * craneProgress;
+      targetY = targetY + (blockCenterY - targetY) * craneProgress;
+    }
+
+    if (!cam.initialized) {
+      cam.x = targetX;
+      cam.y = targetY;
+      cam.initialized = true;
+    } else {
+      const follow = preset.camera.followStrength;
+      cam.x += (targetX - cam.x) * follow;
+      cam.y += (targetY - cam.y) * follow;
+    }
+
+    // 4. Camera kick on keystroke!
+    if (typedDeltaThisFrame > 0) {
+      cam.kick = Math.min(1.35, cam.kick + 0.65 * Math.min(2, typedDeltaThisFrame));
+      cam.kickDirX = (rand() - 0.5) * 2;
+      cam.kickDirY = (rand() - 0.5) * 2;
+      cam.kickDirR = (rand() - 0.5) * 2;
+    }
+    cam.kick *= Math.pow(0.76, dt * 60);
+
+    // Ambient gentle cinematic handheld drift
+    const driftX = Math.sin(t * 0.85) * 7 * resScale;
+    const driftY = Math.cos(t * 0.62) * 6 * resScale;
+    const driftRotY = Math.sin(t * 0.55) * 1.4;
+    const driftRotX = Math.cos(t * 0.48) * 1.0;
+
+    // Crane Pull-Back interpolation (Velvet & Sunset)
+    const cScaleBase = preset.camera.baseScale;
+    const cScale = craneCfg.cranePullBack
+      ? cScaleBase + ((craneCfg.craneEndScale || 0.65) - cScaleBase) * craneProgress
+      : cScaleBase;
+    const rotX = (preset.camera.rotX + driftRotX) * (1 - craneProgress * 0.62);
+    const rotY = (preset.camera.rotY + driftRotY) * (1 - craneProgress * 0.72);
+    const rotZ = (preset.camera.rotZ + cam.kick * preset.camera.kickRoll * cam.kickDirR) * (1 - craneProgress * 0.78);
+    const finalScale = cScale + cam.kick * preset.camera.kickZoom;
+
+    const shakeX = cam.kick * preset.camera.kickShakeX * cam.kickDirX * resScale;
+    const shakeY = cam.kick * preset.camera.kickShakeY * cam.kickDirY * resScale;
+
+    // Position camera-rig so (cam.x, cam.y) sits centered in the 9:16 TikTok safe zone
+    const verticalBiasY = isVertical ? -height * 0.045 : 0;
+    const tx = -cam.x + driftX + shakeX;
+    const ty = -cam.y + verticalBiasY + driftY + shakeY;
+
+    cameraRigEl.style.transform =
+      `scale(${finalScale.toFixed(4)}) ` +
+      `rotateX(${rotX.toFixed(2)}deg) ` +
+      `rotateY(${rotY.toFixed(2)}deg) ` +
+      `rotateZ(${rotZ.toFixed(2)}deg) ` +
+      `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0px)`;
+
+    // 5. Measure live cursor screen-space position AFTER 3D transform for sparks & lens flares!
+    let cursorScreen = null;
+    if (cursorEl) {
+      const rect = cursorEl.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        cursorScreen = {
+          x: rect.left + rect.width * 0.5,
+          y: rect.top + rect.height * 0.5
+        };
+      }
+    }
+
+    // Spawn sparks when new characters appear (Spark = heavy sparks, Sunset = gentle embers, Velvet = clean no sparks)
+    if (typedDeltaThisFrame > 0 && cursorScreen) {
+      const burst = config.preset === 'spark' ? 16 : config.preset === 'sunset' ? 4 : 0;
+      if (burst > 0) {
+        spawnSparks(cursorScreen.x, cursorScreen.y, burst * Math.min(2, typedDeltaThisFrame), lastTypedAccent);
+      }
+    }
+
+    // 6. Draw Background & Foreground FX canvases
+    drawBackground(t, dt);
+    drawForegroundFX(t, dt, cursorScreen);
+
+    // Subtle fade-in (0.35s) and fade-out (0.75s)
+    let masterFade = 1;
+    if (t < 0.35) masterFade = t / 0.35;
+    if (t > totalDuration - 0.75) masterFade = Math.max(0, (totalDuration - t) / 0.75);
+    document.getElementById('viewport').style.opacity = masterFade.toFixed(3);
+  };
+})();
+</script>
+</body>
+</html>
